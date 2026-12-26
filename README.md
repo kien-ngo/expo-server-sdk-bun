@@ -23,24 +23,26 @@ bun add expo-server-sdk-bun
 Request payload format is documented [here](https://docs.expo.dev/push-notifications/sending-notifications/#message-request-format).
 
 ```ts
-import { Expo, type ExpoPushTicket } from 'expo-server-sdk-bun';
+import { Expo, type ExpoPushMessage, type ExpoPushTicket } from 'expo-server-sdk-bun';
 
 // Create a new Expo SDK client
-// optionally provide an access token if you have enabled push security
+// optionally provide an access token if you have enabled push security.
+// Bun loads .env files by itself, so Bun.env has their variables too
 const expo = new Expo({
-  accessToken: process.env.EXPO_ACCESS_TOKEN,
+  accessToken: Bun.env.EXPO_ACCESS_TOKEN,
 });
 
-const targetPushTokens: string[] = [];
+const pushTokens = ['ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]'];
 
 // Create the messages that you want to send to clients
-const messages = targetPushTokens.map((pushToken) => {
-  // Each push token looks like "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
-  // Check that all push tokens have valid Expo push token format
+const messages: ExpoPushMessage[] = [];
+for (const pushToken of pushTokens) {
+  // Skip anything that is not an Expo push token
   if (!Expo.isExpoPushToken(pushToken)) {
-    throw new Error(`Push token ${pushToken} is not a valid Expo push token`);
+    console.error(`Push token ${pushToken} is not a valid Expo push token`);
+    continue;
   }
-  return {
+  messages.push({
     to: pushToken,
     body: 'This is a test notification',
     badge: 2,
@@ -48,8 +50,8 @@ const messages = targetPushTokens.map((pushToken) => {
     richContent: {
       image: 'https://example.com/statics/some-image-here-if-you-want.jpg',
     },
-  };
-});
+  });
+}
 
 // The Expo push notification service accepts batches of notifications so
 // that you don't need to send 1000 requests to send 1000 notifications. We
@@ -112,7 +114,7 @@ for (const chunk of receiptIdChunks) {
 
     failedReceipts.forEach(({ message, details }) => {
       console.error(`There was an error sending a notification: ${message}`);
-      if (details && details.error) {
+      if (details?.error) {
         // The error codes are listed in the Expo documentation:
         // https://docs.expo.dev/push-notifications/sending-notifications/#individual-errors
         // You must handle the errors appropriately.
@@ -147,7 +149,7 @@ The code in `src/lib/` is ported from [promise-limit](https://github.com/featuri
 
 ## See Also
 
-- https://github.com/expo-community/expo-server-sdk-node
+- https://github.com/expo/expo-server-sdk-node
 - https://github.com/expo-community/expo-server-sdk-ruby
 - https://github.com/expo-community/expo-server-sdk-python
 - https://github.com/katayama8000/expo-push-notification-client-rust

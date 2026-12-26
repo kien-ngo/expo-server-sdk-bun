@@ -10,7 +10,7 @@ test.each([
     console.log(JSON.stringify([sendApiUrl, getReceiptsApiUrl]));`;
   // Read once when the module loads, so each value needs its own process
   const child = Bun.spawn([process.execPath, '-e', script], {
-    env: { ...process.env, EXPO_BASE_URL: baseUrl },
+    env: { ...Bun.env, EXPO_BASE_URL: baseUrl },
   });
   expect(await new Response(child.stdout).json()).toEqual([
     `${expected}/--/api/v2/push/send`,
