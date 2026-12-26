@@ -1,0 +1,13 @@
+[lint]
+flavor = "oxlint"
+typeAware = true
+
+[fmt]
+printWidth = 100
+singleQuote = true
+
+[test]
+coverage = true
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["src/__tests__/**"]
+coverageThreshold = 1.0
