@@ -203,10 +203,10 @@ export class Expo {
       requestHeaders.set('Authorization', `Bearer ${this.accessToken}`);
     }
 
-    let requestBody: string | Buffer = json;
+    let requestBody: string | Buffer<ArrayBuffer> = json;
     if (options.shouldCompress(json)) {
       requestHeaders.set('Content-Encoding', 'zstd');
-      requestBody = Bun.zstdCompressSync(json);
+      requestBody = Bun.zstdCompressSync(json) as Buffer<ArrayBuffer>;
     }
 
     const response = await fetch(url, {

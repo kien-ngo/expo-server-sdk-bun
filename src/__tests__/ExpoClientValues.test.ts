@@ -12,7 +12,7 @@ test.each([
   const child = Bun.spawn([process.execPath, '-e', script], {
     env: { ...process.env, EXPO_BASE_URL: baseUrl },
   });
-  expect(await child.stdout.json()).toEqual([
+  expect(await new Response(child.stdout).json()).toEqual([
     `${expected}/--/api/v2/push/send`,
     `${expected}/--/api/v2/push/getReceipts`,
   ]);

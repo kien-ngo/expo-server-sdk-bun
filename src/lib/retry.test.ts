@@ -247,7 +247,7 @@ describe('operation timeout', () => {
         operation({ unref: ${unref}, consistentOperationTimeouts: ${consistent} })
           .attempt(() => {}, { timeout: 20, cb: () => console.log('timeout') });`;
       const child = Bun.spawn([process.execPath, '-e', script], { timeout: 5000 });
-      expect(await child.stdout.text()).toBe(output);
+      expect(await new Response(child.stdout).text()).toBe(output);
       expect(await child.exited).toBe(0);
     },
   );
