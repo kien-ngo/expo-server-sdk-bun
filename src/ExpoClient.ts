@@ -320,10 +320,10 @@ export type ExpoClientOptions = {
    * The HTTP proxy to send requests through, as in the `proxy` option of Bun's `fetch`. Without it,
    * Bun follows the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables.
    */
-  proxy: string | { url: string; headers?: Record<string, string> };
+  proxy: string | { url: string; headers?: Record<string, string> } | undefined;
   maxConcurrentRequests: number;
   retryMinTimeout: number;
-  accessToken: string;
+  accessToken: string | undefined;
 };
 
 export type ExpoPushToken = string;
