@@ -1,138 +1,83 @@
-// Source: https://github.com/featurist/promise-limit/blob/master/index.js
+/**
+ * Limits how many promise-returning functions run at the same time.
+ *
+ * Ported from promise-limit 2.7.0 (ISC, Tim Macfarlane): https://github.com/featurist/promise-limit
+ */
 
-function limiter(count: number) {
+export interface Limit {
+  /**
+   * Runs `fn` as soon as fewer than `concurrency` calls are outstanding, and settles the way `fn`
+   * does. Functions start in the order in which they were passed.
+   */
+  <T>(fn: () => T | Promise<T>): Promise<T>;
+
+  /**
+   * Maps an array with `mapper` within the limit. When a call to `mapper` rejects, the result
+   * rejects with the same reason and `mapper` is not called for the items that have not started.
+   */
+  map<T, U>(
+    items: readonly T[],
+    mapper: (value: T, index: number, items: readonly T[]) => U | Promise<U>,
+  ): Promise<U[]>;
+
+  /** The number of functions waiting to start. */
+  readonly queue: number;
+}
+
+/**
+ * Returns a function that runs at most `concurrency` calls at a time. `0` or `undefined` means no
+ * limit.
+ */
+export function promiseLimit(concurrency?: number): Limit {
+  const limit = concurrency || Infinity;
+  const waiting: (() => void)[] = [];
   let outstanding = 0;
-  var jobs = [];
 
-  function remove() {
-    outstanding--;
-
-    if (outstanding < count) {
-      dequeue();
-    }
-  }
-
-  function dequeue() {
-    var job = jobs.shift();
-    // @ts-ignore
-    semaphore.queue = jobs.length;
-
-    if (job) {
-      run(job.fn).then(job.resolve).catch(job.reject);
-    }
-  }
-
-  function queue(fn) {
-    return new Promise(function (resolve, reject) {
-      jobs.push({ fn: fn, resolve: resolve, reject: reject });
-      // @ts-ignore
-      semaphore.queue = jobs.length;
-    });
-  }
-
-  function run(fn) {
+  async function run<T>(fn: () => T | Promise<T>): Promise<T> {
     outstanding++;
     try {
-      return Promise.resolve(fn()).then(
-        function (result) {
-          remove();
-          return result;
-        },
-        function (error) {
-          remove();
-          throw error;
-        },
-      );
-    } catch (err) {
-      remove();
-      return Promise.reject(err);
+      // Promise.try turns a synchronous throw into a rejection, so a long queue of functions that
+      // throw is worked off in separate microtasks instead of one deep recursion
+      return await Promise.try(fn);
+    } finally {
+      outstanding--;
+      waiting.shift()?.();
     }
   }
 
-  var semaphore = function (fn) {
-    if (outstanding >= count) {
-      return queue(fn);
-    } else {
+  function limited<T>(fn: () => T | Promise<T>): Promise<T> {
+    if (outstanding < limit) {
       return run(fn);
     }
-  };
-
-  return semaphore;
-}
-
-function map(items, mapper) {
-  var failed = false;
-
-  var limit = this;
-
-  return Promise.all(
-    items.map(function () {
-      var args = arguments;
-      return limit(function () {
-        if (!failed) {
-          return mapper.apply(undefined, args).catch(function (e) {
-            failed = true;
-            throw e;
-          });
-        }
-      });
-    }),
-  );
-}
-
-function addExtras(fn) {
-  fn.queue = 0;
-  fn.map = map;
-  return fn;
-}
-
-export function promiseLimit(count: number) {
-  if (count) {
-    return addExtras(limiter(count));
-  } else {
-    return addExtras(function (fn) {
-      return fn();
+    return new Promise<T>((resolve) => {
+      waiting.push(() => resolve(run(fn)));
     });
   }
+
+  async function map<T, U>(
+    items: readonly T[],
+    mapper: (value: T, index: number, items: readonly T[]) => U | Promise<U>,
+  ): Promise<U[]> {
+    let failed = false;
+    return await Promise.all(
+      items.map((item, index) =>
+        limited(async (): Promise<U> => {
+          if (failed) {
+            // Promise.all has already rejected, so nobody sees this value
+            return undefined as U;
+          }
+          try {
+            return await mapper(item, index, items);
+          } catch (error) {
+            failed = true;
+            throw error;
+          }
+        }),
+      ),
+    );
+  }
+
+  return Object.defineProperty(Object.assign(limited, { map }), 'queue', {
+    get: () => waiting.length,
+  }) as Limit;
 }
-
-/**
- * Returns a function that can be used to wrap promise returning functions,
- * limiting them to concurrency outstanding calls.
- * @param concurrency the concurrency, i.e. 1 will limit calls to one at a
- * time, effectively in sequence or serial. 2 will allow two at a time, etc.
- * 0 or undefined specify no limit, and all calls will be run in parallel.
- */
-// declare function limitFactory<T>(concurrency?: number): limit<T>
-
-// declare type limit<T> = limitFunc<T> & limitInterface<T>
-
-// declare interface limitInterface<T> {
-/**
- * Maps an array of items using mapper, but limiting the number of concurrent
- * calls to mapper with the concurrency of limit. If at least one call to
- * mapper returns a rejected promise, the result of map is a the same rejected
- * promise, and no further calls to mapper are made.
- * @param items any items
- * @param mapper iterator
- */
-// map<U>(items: ReadonlyArray<T>, mapper: (value: T) => Promise<U>): Promise<U[]>
-
-/**
- * Returns the queue length, the number of jobs that are waiting to be started.
- * You could use this to throttle incoming jobs, so the queue doesn't
- * overwhealm the available memory - for e.g. pause() a stream.
- */
-// queue: number
-// }
-
-/**
- * A function that limits calls to fn, based on concurrency above. Returns a
- * promise that resolves or rejects the same value or error as fn. All functions
- * are executed in the same order in which they were passed to limit. fn must
- * return a promise.
- * @param fn a function that is called with no arguments and returns a promise.
- * You can pass arguments to your function by putting it inside another function,
- * i.e. `() -> myfunc(a, b, c)`.
- */
-// declare type limitFunc<T> = (fn: () => Promise<T>) => Promise<T>

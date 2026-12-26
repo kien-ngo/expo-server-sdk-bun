@@ -1,15 +1,11 @@
 /**
- * expo-server-sdk
+ * expo-server-sdk-bun
  *
  * Use this if you are running Bun on your server backend when you are working with Expo
  * Application Services
  * https://expo.dev
  */
-import assert from 'node:assert';
-import { Agent } from 'node:http';
-import { gzipSync } from 'node:zlib';
-const promiseRetry = require('./lib/promise-retry');
-
+import { version } from '../package.json' with { type: 'json' };
 import {
   defaultConcurrentRequestLimit,
   getReceiptsApiUrl,
@@ -17,20 +13,21 @@ import {
   pushNotificationReceiptChunkLimit,
   requestRetryMinTimeout,
   sendApiUrl,
-} from './ExpoClientValues';
-import { promiseLimit } from './lib/promise-limit';
+} from './ExpoClientValues.ts';
+import { promiseLimit } from './lib/promise-limit.ts';
+import { promiseRetry } from './lib/promise-retry.ts';
 
 export class Expo {
   static pushNotificationChunkSizeLimit = pushNotificationChunkLimit;
   static pushNotificationReceiptChunkSizeLimit = pushNotificationReceiptChunkLimit;
 
-  private httpAgent: Agent | undefined;
+  private proxy: ExpoClientOptions['proxy'] | undefined;
   private limitConcurrentRequests: <T>(thunk: () => Promise<T>) => Promise<T>;
   private accessToken: string | undefined;
   private retryMinTimeout: number;
 
   constructor(options: Partial<ExpoClientOptions> = {}) {
-    this.httpAgent = options.httpAgent;
+    this.proxy = options.proxy;
     this.limitConcurrentRequests = promiseLimit(
       options.maxConcurrentRequests ?? defaultConcurrentRequestLimit,
     );
@@ -95,7 +92,7 @@ export class Expo {
       const apiError: ExtensibleError = new Error(
         `Expected Expo to respond with ${actualMessagesCount} ${
           actualMessagesCount === 1 ? 'ticket' : 'tickets'
-        } but got ${data.length}`,
+        } but ${Array.isArray(data) ? `got ${data.length}` : 'received data of another type'}`,
       );
       apiError['data'] = data;
       throw apiError;
@@ -195,35 +192,28 @@ export class Expo {
   }
 
   private async requestAsync(url: string, options: RequestOptions): Promise<any> {
-    let requestBody: BodyInit | undefined;
-
-    const sdkVersion = require('../package.json').version;
+    const json = JSON.stringify(options.body);
     const requestHeaders = new Headers({
       Accept: 'application/json',
       'Accept-Encoding': 'gzip, deflate',
-      'User-Agent': `expo-server-sdk-node/${sdkVersion}`,
+      'User-Agent': `expo-server-sdk-node/${version}`,
+      'Content-Type': 'application/json',
     });
     if (this.accessToken) {
       requestHeaders.set('Authorization', `Bearer ${this.accessToken}`);
     }
 
-    if (options.body != null) {
-      const json = JSON.stringify(options.body);
-      assert(json != null, `JSON request body must not be null`);
-      if (options.shouldCompress(json)) {
-        requestBody = new Uint8Array(gzipSync(Buffer.from(json)));
-        requestHeaders.set('Content-Encoding', 'gzip');
-      } else {
-        requestBody = json;
-      }
-
-      requestHeaders.set('Content-Type', 'application/json');
+    let requestBody: string | Buffer<ArrayBuffer> = json;
+    if (options.shouldCompress(json)) {
+      requestHeaders.set('Content-Encoding', 'zstd');
+      requestBody = Bun.zstdCompressSync(json) as Buffer<ArrayBuffer>;
     }
 
     const response = await fetch(url, {
       method: options.httpMethod,
-      body: requestBody,
       headers: requestHeaders,
+      body: requestBody,
+      ...(this.proxy && { proxy: this.proxy }),
     });
 
     if (response.status !== 200) {
@@ -233,7 +223,7 @@ export class Expo {
 
     const textBody = await response.text();
     // We expect the API response body to be JSON
-    let result: ApiResult;
+    let result: ApiResult | null;
     try {
       result = JSON.parse(textBody);
     } catch {
@@ -241,30 +231,30 @@ export class Expo {
       throw apiError;
     }
 
-    if (result.errors) {
-      const apiError = this.getErrorFromResult(response, result);
+    if (result?.errors) {
+      const apiError = this.getErrorFromResult(response, result.errors);
       throw apiError;
     }
 
-    return result.data;
+    return result?.data;
   }
 
   private async parseErrorResponseAsync(response: Response): Promise<Error> {
     const textBody = await response.text();
-    let result: ApiResult;
+    let result: ApiResult | null;
     try {
       result = JSON.parse(textBody);
     } catch {
       return await this.getTextResponseErrorAsync(response, textBody);
     }
 
-    if (!result.errors || !Array.isArray(result.errors) || !result.errors.length) {
+    if (!Array.isArray(result?.errors) || !result.errors.length) {
       const apiError: ExtensibleError = await this.getTextResponseErrorAsync(response, textBody);
       apiError['errorData'] = result;
       return apiError;
     }
 
-    return this.getErrorFromResult(response, result);
+    return this.getErrorFromResult(response, result.errors);
   }
 
   private async getTextResponseErrorAsync(response: Response, text: string): Promise<Error> {
@@ -277,14 +267,14 @@ export class Expo {
   }
 
   /**
-   * Returns an error for the first API error in the result, with an optional `others` field that
+   * Returns an error for the first of the API errors, with an optional `others` field that
    * contains any other errors.
    */
-  private getErrorFromResult(response: Response, result: ApiResult): Error {
-    const noErrorsMessage = `Expected at least one error from Expo`;
-    assert(result.errors, noErrorsMessage);
-    const [errorData, ...otherErrorData] = result.errors;
-    assert.ok(errorData, noErrorsMessage);
+  private getErrorFromResult(response: Response, errors: ApiResultError[]): Error {
+    const [errorData, ...otherErrorData] = errors;
+    if (!errorData) {
+      throw new Error(`Expected at least one error from Expo`);
+    }
     const error = this.getErrorFromResultError(errorData);
     if (otherErrorData.length) {
       error['others'] = otherErrorData.map((data) => this.getErrorFromResultError(data));
@@ -326,15 +316,22 @@ export class Expo {
 export default Expo;
 
 export type ExpoClientOptions = {
-  httpAgent: Agent;
+  /**
+   * The HTTP proxy to send requests through, as in the `proxy` option of Bun's `fetch`. Without it,
+   * Bun follows the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables.
+   */
+  proxy: string | { url: string; headers?: Record<string, string> } | undefined;
   maxConcurrentRequests: number;
   retryMinTimeout: number;
-  accessToken: string;
+  accessToken: string | undefined;
 };
 
 export type ExpoPushToken = string;
 
-// see "Message request format" at https://docs.expo.dev/push-notifications/sending-notifications/#message-request-format
+/**
+ * Each field is documented under "Message request format" at
+ * https://docs.expo.dev/push-notifications/sending-notifications/#message-request-format
+ */
 export type ExpoPushMessage = {
   to: ExpoPushToken | ExpoPushToken[];
   data?: Record<string, unknown>;
@@ -363,6 +360,14 @@ export type ExpoPushMessage = {
   mutableContent?: boolean;
   collapseId?: string;
   tag?: string;
+  threadId?: string;
+  targetContentId?: string;
+  relevanceScore?: number;
+  filterCriteria?: string;
+  contentAvailable?: boolean;
+  /**
+   * @deprecated Use `contentAvailable` instead.
+   */
   _contentAvailable?: boolean;
 };
 
@@ -406,7 +411,7 @@ export type ExpoPushReceipt = ExpoPushSuccessReceipt | ExpoPushErrorReceipt;
 
 type RequestOptions = {
   httpMethod: 'get' | 'post';
-  body?: any;
+  body: ExpoPushMessage[] | { ids: string[] };
   shouldCompress: (body: string) => boolean;
 };
 

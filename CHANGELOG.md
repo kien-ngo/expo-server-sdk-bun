@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.0.0
+
+Brings over the changes of [expo-server-sdk-node](https://github.com/expo/expo-server-sdk-node) from 5.0.0 to 8.1.0.
+
+### ⚠ BREAKING CHANGES
+
+- The package is ESM-only
+- Requires Bun 1.3.4 or later. Older versions ignore a `proxy` that is an object
+- `proxy` replaces the `httpAgent` option, which had no effect because Bun's `fetch` ignores it
+
+### Features
+
+- Compress request bodies with zstd instead of gzip
+- Add `threadId`, `targetContentId`, `relevanceScore`, `filterCriteria` and `contentAvailable` to `ExpoPushMessage`, and deprecate `_contentAvailable`
+
+### Bug Fixes
+
+- Report a response without a list of tickets, or with `null` as its body, as an API error instead of a `TypeError`
+- Report an empty list of errors as a plain `Error` instead of an `AssertionError`
+- Accept `undefined` as `accessToken` and `proxy` in the types, so that `Bun.env` values fit under `exactOptionalPropertyTypes`
+- Leave the tests out of the published package
+
 ## [4.0.0](https://github.com/expo/expo-server-sdk-node/compare/v3.15.0...v4.0.0) (2025-08-18)
 
 ### ⚠ BREAKING CHANGES
