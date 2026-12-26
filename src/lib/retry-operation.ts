@@ -1,162 +1,166 @@
-function RetryOperation(timeouts, options) {
-  // Compatibility for the old (timeouts, retryForever) signature
-  if (typeof options === 'boolean') {
-    options = { forever: options };
-  }
+/**
+ * A single operation that is retried after each of a list of timeouts.
+ *
+ * Ported from node-retry (MIT, Tim Koschützki and Felix Geisendörfer), commit 05e9050 of
+ * 2026-11-26: https://github.com/tim-kos/node-retry
+ */
 
-  this._originalTimeouts = JSON.parse(JSON.stringify(timeouts));
-  this._timeouts = timeouts;
-  this._options = options || {};
-  this._maxRetryTime = (options && options.maxRetryTime) || Infinity;
-  this._fn = null;
-  this._errors = [];
-  this._attempts = 1;
-  this._operationTimeout = null;
-  this._operationTimeoutCb = null;
-  this._timeout = null;
-  this._operationStart = null;
-  this._timer = null;
-
-  if (this._options.forever) {
-    this._cachedTimeouts = this._timeouts.slice(0);
-  }
-}
-module.exports = RetryOperation;
-
-RetryOperation.prototype.reset = function () {
-  this._attempts = 1;
-  this._timeouts = this._originalTimeouts.slice(0);
+export type RetryOperationOptions = {
+  /** Keeps retrying with the last timeout once all of them are used. Default: false. */
+  forever?: boolean | undefined;
+  /** Lets the process exit while a retry is pending. Default: false. */
+  unref?: boolean | undefined;
+  /** The most milliseconds that all attempts may take together. Default: `Infinity`. */
+  maxRetryTime?: number | undefined;
+  /**
+   * Treats the operation timeout of the first attempt like those of the retries: its callback gets
+   * the attempt number, and `unref` applies to it. Default: false.
+   */
+  consistentOperationTimeouts?: boolean | undefined;
 };
 
-RetryOperation.prototype.stop = function () {
-  if (this._timeout) {
-    clearTimeout(this._timeout);
-  }
-  if (this._timer) {
-    clearTimeout(this._timer);
-  }
+type AttemptFunction = (attempt: number) => unknown;
 
-  this._timeouts = [];
-  this._cachedTimeouts = null;
+export type OperationTimeout = {
+  /** Milliseconds after which `cb` is called if the attempt is still running. */
+  timeout?: number;
+  cb?: (attempt?: number) => void;
 };
 
-RetryOperation.prototype.retry = function (err) {
-  if (this._timeout) {
-    clearTimeout(this._timeout);
-  }
+export class RetryOperation {
+  private readonly originalTimeouts: readonly number[];
+  private timeouts: number[];
+  private readonly options: RetryOperationOptions;
+  private repeatedTimeout: number | undefined;
+  private fn: AttemptFunction | undefined;
+  private errorList: Error[] = [];
+  private attemptCount = 1;
+  private operationStart = 0;
+  private operationTimeout: OperationTimeout = {};
+  private operationTimer: NodeJS.Timeout | undefined;
+  private retryTimer: NodeJS.Timeout | undefined;
 
-  if (!err) {
-    return false;
-  }
-  var currentTime = new Date().getTime();
-  if (err && currentTime - this._operationStart >= this._maxRetryTime) {
-    this._errors.push(err);
-    this._errors.unshift(new Error('RetryOperation timeout occurred'));
-    return false;
-  }
-
-  this._errors.push(err);
-
-  var timeout = this._timeouts.shift();
-  if (timeout === undefined) {
-    if (this._cachedTimeouts) {
-      // retry forever, only keep last error
-      this._errors.splice(0, this._errors.length - 1);
-      timeout = this._cachedTimeouts.slice(-1);
-    } else {
-      return false;
+  /** `options` can also be a boolean that stands for `forever`. */
+  constructor(timeouts: readonly number[], options: RetryOperationOptions | boolean = {}) {
+    this.originalTimeouts = [...timeouts];
+    this.timeouts = [...timeouts];
+    this.options = typeof options === 'boolean' ? { forever: options } : options;
+    if (this.options.forever) {
+      this.repeatedTimeout = timeouts.at(-1);
     }
   }
 
-  var self = this;
-  this._timer = setTimeout(function () {
-    self._attempts++;
+  /** Makes the operation ready to be attempted again from the start. */
+  reset(): void {
+    this.attemptCount = 1;
+    this.timeouts = [...this.originalTimeouts];
+  }
 
-    if (self._operationTimeoutCb) {
-      self._timeout = setTimeout(function () {
-        self._operationTimeoutCb(self._attempts);
-      }, self._operationTimeout);
+  /** Cancels a pending retry and allows no more of them. */
+  stop(): void {
+    clearTimeout(this.operationTimer);
+    clearTimeout(this.retryTimer);
+    this.timeouts = [];
+    this.repeatedTimeout = undefined;
+  }
 
-      if (self._options.unref) {
-        self._timeout.unref();
+  /**
+   * Schedules another attempt if there is an error and retries are left, and returns whether it
+   * did.
+   */
+  retry(error?: Error | null): boolean {
+    clearTimeout(this.operationTimer);
+
+    if (!error) {
+      return false;
+    }
+
+    this.errorList.push(error);
+    if (Date.now() - this.operationStart >= (this.options.maxRetryTime || Infinity)) {
+      this.errorList.unshift(new Error('RetryOperation timeout occurred'));
+      return false;
+    }
+
+    let timeout = this.timeouts.shift();
+    if (timeout === undefined) {
+      if (this.repeatedTimeout === undefined) {
+        return false;
+      }
+      // Only keep the last error, or the list would grow forever
+      this.errorList = [error];
+      timeout = this.repeatedTimeout;
+    }
+
+    this.retryTimer = setTimeout(() => {
+      this.attemptCount++;
+      this.startOperationTimer(this.attemptCount, this.options.unref);
+      this.fn?.(this.attemptCount);
+    }, timeout);
+    if (this.options.unref) {
+      this.retryTimer.unref();
+    }
+
+    return true;
+  }
+
+  /** Calls `fn` now, and again after each successful call to `retry`. */
+  attempt(fn: AttemptFunction, operationTimeout: OperationTimeout = {}): void {
+    this.fn = fn;
+    this.operationTimeout = { ...this.operationTimeout, ...operationTimeout };
+
+    if (this.options.consistentOperationTimeouts) {
+      this.startOperationTimer(this.attemptCount, this.options.unref);
+    } else {
+      this.startOperationTimer(undefined, false);
+    }
+
+    this.operationStart = Date.now();
+    fn(this.attemptCount);
+  }
+
+  /** The errors given to `retry`, in order. */
+  errors(): Error[] {
+    return this.errorList;
+  }
+
+  /** The number of the current attempt, starting at 1. */
+  attempts(): number {
+    return this.attemptCount;
+  }
+
+  /** The most frequent error by message, or the later one of several that are equally frequent. */
+  mainError(): Error | null {
+    const counts = new Map<string, number>();
+    let mainError: Error | null = null;
+    let mainErrorCount = 0;
+
+    for (const error of this.errorList) {
+      const count = (counts.get(error.message) ?? 0) + 1;
+      counts.set(error.message, count);
+
+      if (count >= mainErrorCount) {
+        mainError = error;
+        mainErrorCount = count;
       }
     }
 
-    self._fn(self._attempts);
-  }, timeout);
-
-  if (this._options.unref) {
-    this._timer.unref();
+    return mainError;
   }
 
-  return true;
-};
-
-RetryOperation.prototype.attempt = function (fn, timeoutOps) {
-  this._fn = fn;
-
-  if (timeoutOps) {
-    if (timeoutOps.timeout) {
-      this._operationTimeout = timeoutOps.timeout;
+  private startOperationTimer(attempt: number | undefined, unref: boolean | undefined): void {
+    const { cb, timeout } = this.operationTimeout;
+    if (!cb) {
+      return;
     }
-    if (timeoutOps.cb) {
-      this._operationTimeoutCb = timeoutOps.cb;
+    this.operationTimer = setTimeout(() => {
+      if (attempt === undefined) {
+        cb();
+      } else {
+        cb(attempt);
+      }
+    }, timeout);
+    if (unref) {
+      this.operationTimer.unref();
     }
   }
-
-  var self = this;
-  if (this._operationTimeoutCb) {
-    this._timeout = setTimeout(function () {
-      self._operationTimeoutCb();
-    }, self._operationTimeout);
-  }
-
-  this._operationStart = new Date().getTime();
-
-  this._fn(this._attempts);
-};
-
-RetryOperation.prototype.try = function (fn) {
-  console.log('Using RetryOperation.try() is deprecated');
-  this.attempt(fn);
-};
-
-RetryOperation.prototype.start = function (fn) {
-  console.log('Using RetryOperation.start() is deprecated');
-  this.attempt(fn);
-};
-
-RetryOperation.prototype.start = RetryOperation.prototype.try;
-
-RetryOperation.prototype.errors = function () {
-  return this._errors;
-};
-
-RetryOperation.prototype.attempts = function () {
-  return this._attempts;
-};
-
-RetryOperation.prototype.mainError = function () {
-  if (this._errors.length === 0) {
-    return null;
-  }
-
-  var counts = {};
-  var mainError = null;
-  var mainErrorCount = 0;
-
-  for (var i = 0; i < this._errors.length; i++) {
-    var error = this._errors[i];
-    var message = error.message;
-    var count = (counts[message] || 0) + 1;
-
-    counts[message] = count;
-
-    if (count >= mainErrorCount) {
-      mainError = error;
-      mainErrorCount = count;
-    }
-  }
-
-  return mainError;
-};
+}

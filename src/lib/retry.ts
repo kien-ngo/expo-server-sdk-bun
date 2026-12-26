@@ -1,99 +1,139 @@
-// Source: https://github.com/tim-kos/node-retry/blob/master/lib/retry.js
-var RetryOperationClass = require('./retry-operation');
+/**
+ * Retries failed operations with exponential backoff.
+ *
+ * Ported from node-retry (MIT, Tim Koschützki and Felix Geisendörfer), commit 05e9050 of
+ * 2026-11-26: https://github.com/tim-kos/node-retry
+ */
+import { RetryOperation, type RetryOperationOptions } from './retry-operation.ts';
 
-exports.operation = function (options) {
-  var timeouts = exports.timeouts(options);
-  return new RetryOperationClass(timeouts, {
-    forever: options && (options.forever || options.retries === Infinity),
-    unref: options && options.unref,
-    maxRetryTime: options && options.maxRetryTime,
-  });
+export type TimeoutsOptions = {
+  /** How many times to retry. `Infinity` is the same as `forever`. Default: 10. */
+  retries?: number | null;
+  /** The exponential factor. Default: 2. */
+  factor?: number;
+  /** Milliseconds before the first retry. Default: 1000. */
+  minTimeout?: number;
+  /** The most milliseconds between two retries. Default: `Infinity`. */
+  maxTimeout?: number;
+  /** Multiplies each timeout by a random factor between 1 and 2. Default: false. */
+  randomize?: boolean;
 };
 
-exports.timeouts = function (options) {
-  if (options instanceof Array) {
-    return [].concat(options);
+export type OperationOptions = TimeoutsOptions & RetryOperationOptions;
+
+const defaultTimeouts = {
+  retries: 10,
+  factor: 2,
+  minTimeout: 1000,
+  maxTimeout: Infinity,
+  randomize: false,
+};
+
+/** Creates a retry operation from backoff options, or from a list of timeouts in milliseconds. */
+export function operation(options: OperationOptions | readonly number[] = {}): RetryOperation {
+  if (isTimeoutList(options)) {
+    return new RetryOperation(timeouts(options));
+  }
+  const { forever, retries, unref, maxRetryTime, consistentOperationTimeouts } = options;
+  return new RetryOperation(timeouts(options), {
+    forever: forever || retries === Infinity,
+    unref,
+    maxRetryTime,
+    consistentOperationTimeouts,
+  });
+}
+
+/** Returns the milliseconds to wait before each retry, in ascending order. */
+export function timeouts(options: OperationOptions | readonly number[] = {}): number[] {
+  if (isTimeoutList(options)) {
+    return [...options];
   }
 
-  var opts = {
-    retries: 10,
-    factor: 2,
-    minTimeout: 1 * 1000,
-    maxTimeout: Infinity,
-    randomize: false,
-  };
-  for (var key in options) {
-    opts[key] = options[key];
-  }
-
-  if (opts.minTimeout > opts.maxTimeout) {
+  const resolved = { ...defaultTimeouts, ...options };
+  if (resolved.minTimeout > resolved.maxTimeout) {
     throw new Error('minTimeout is greater than maxTimeout');
   }
 
-  var timeouts = [];
-  for (var i = 0; i < opts.retries; i++) {
-    timeouts.push(this.createTimeout(i, opts));
+  // The last timeout repeats when retrying forever, so infinite retries need only a finite list.
+  // (node-retry loops until it runs out of memory here.)
+  const count = resolved.retries === Infinity ? defaultTimeouts.retries : (resolved.retries ?? 0);
+
+  const result: number[] = [];
+  for (let attempt = 0; attempt < count; attempt++) {
+    result.push(createTimeout(attempt, resolved));
+  }
+  if (options.forever && !result.length) {
+    result.push(createTimeout(0, resolved));
   }
 
-  if (options && options.forever && !timeouts.length) {
-    timeouts.push(this.createTimeout(i, opts));
-  }
+  return result.sort((a, b) => a - b);
+}
 
-  // sort the array numerically ascending
-  timeouts.sort(function (a, b) {
-    return a - b;
-  });
+/** Returns the milliseconds to wait before the retry with this index. */
+export function createTimeout(
+  attempt: number,
+  options: Required<Omit<TimeoutsOptions, 'retries'>>,
+): number {
+  const random = options.randomize ? Math.random() + 1 : 1;
+  const timeout = Math.round(
+    random * Math.max(options.minTimeout, 1) * Math.pow(options.factor, attempt),
+  );
+  return Math.min(timeout, options.maxTimeout);
+}
 
-  return timeouts;
-};
+type Method = (...args: any[]) => unknown;
 
-exports.createTimeout = function (attempt, opts) {
-  var random = opts.randomize ? Math.random() + 1 : 1;
+/**
+ * Replaces methods that take a Node-style callback as their last argument with versions that retry.
+ * Wraps every method of `obj` unless `methods` names the ones to wrap.
+ */
+export function wrap(obj: object, methods?: readonly string[]): void;
+export function wrap(
+  obj: object,
+  options: OperationOptions | undefined,
+  methods?: readonly string[],
+): void;
+export function wrap(
+  obj: object,
+  optionsOrMethods?: OperationOptions | readonly string[],
+  methodNames?: readonly string[],
+): void {
+  const target = obj as Record<string, Method>;
+  const [options, names] = isMethodList(optionsOrMethods)
+    ? [undefined, optionsOrMethods]
+    : [optionsOrMethods, methodNames];
 
-  var timeout = Math.round(random * Math.max(opts.minTimeout, 1) * Math.pow(opts.factor, attempt));
-  timeout = Math.min(timeout, opts.maxTimeout);
-
-  return timeout;
-};
-
-exports.wrap = function (obj, options, methods) {
-  if (options instanceof Array) {
-    methods = options;
-    options = null;
-  }
-
-  if (!methods) {
-    methods = [];
-    for (var key in obj) {
-      if (typeof obj[key] === 'function') {
-        methods.push(key);
-      }
+  for (const name of names ?? Object.keys(target)) {
+    const original = target[name];
+    if (typeof original !== 'function') {
+      continue;
     }
-  }
 
-  for (var i = 0; i < methods.length; i++) {
-    var method = methods[i];
-    var original = obj[method];
+    function retryWrapper(...args: any[]): void {
+      const op = operation(options);
+      const callback: Method = args.pop();
 
-    obj[method] = function retryWrapper(original) {
-      var op = exports.operation(options);
-      var args = Array.prototype.slice.call(arguments, 1);
-      var callback = args.pop();
-
-      args.push(function (err) {
-        if (op.retry(err)) {
-          return;
-        }
-        if (err) {
-          arguments[0] = op.mainError();
-        }
-        callback.apply(this, arguments);
+      op.attempt(() => {
+        original!.call(target, ...args, function (this: unknown, err?: Error, ...results: any[]) {
+          if (op.retry(err)) {
+            return;
+          }
+          callback.call(this, err ? op.mainError() : err, ...results);
+        });
       });
-
-      op.attempt(function () {
-        original.apply(obj, args);
-      });
-    }.bind(obj, original);
-    obj[method].options = options;
+    }
+    target[name] = Object.assign(retryWrapper, { options });
   }
-};
+}
+
+function isTimeoutList(
+  options: OperationOptions | readonly number[],
+): options is readonly number[] {
+  return Array.isArray(options);
+}
+
+function isMethodList(
+  options: OperationOptions | readonly string[] | undefined,
+): options is readonly string[] {
+  return Array.isArray(options);
+}
