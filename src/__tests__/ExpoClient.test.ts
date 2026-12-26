@@ -1,457 +1,491 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from '@jest/globals';
-import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
-import assert from 'node:assert';
-import { randomUUID } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
-import ExpoClient, { ExpoPushMessage } from '../ExpoClient';
-import { getReceiptsApiUrl, sendApiUrl } from '../ExpoClientValues';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import packageJson from '../../package.json' with { type: 'json' };
+import ExpoClient, {
+  Expo,
+  type ExpoClientOptions,
+  type ExpoPushMessage,
+  type ExpoPushTicket,
+} from '../ExpoClient.ts';
+import { getReceiptsApiUrl, sendApiUrl } from '../ExpoClientValues.ts';
+import { MockExpoServer } from './mockExpoServer.ts';
 
 const accessToken = 'foobar';
-const mockTickets = [{ status: 'ok', id: randomUUID() }];
-const mockReceipts = {};
-const validationError = HttpResponse.json(
-  { errors: [{ code: 'VALIDATION_ERROR' }] },
-  { status: 400 },
-);
+const mockTickets: ExpoPushTicket[] = [{ status: 'ok', id: crypto.randomUUID() }];
+const mockReceipts = { [crypto.randomUUID()]: { status: 'ok' } };
 
-const server = setupServer(
-  http.post(sendApiUrl, async ({ request }) => {
-    if (request.headers.get('Content-Type') !== 'application/json') {
-      return validationError;
-    }
-    if (request.headers.get('Authorization') !== `Bearer ${accessToken}`) {
-      return HttpResponse.json(
-        { error: 'invalid_token', error_description: 'The bearer token is invalid' },
-        { status: 401 },
-      );
-    }
-    let body;
-    if (request.headers.get('Content-Encoding') === 'gzip') {
-      body = JSON.parse(gunzipSync(await request.arrayBuffer()).toString());
-    } else {
-      body = await request.json();
-    }
+let server: MockExpoServer;
 
-    if (typeof body != 'object') {
-      return HttpResponse.text('Not Found', { status: 404 });
-    }
-    if (!body || !(body['to'] || Array.isArray(body))) {
-      return validationError;
-    }
-
-    return HttpResponse.json({ data: mockTickets });
-  }),
-  http.post(getReceiptsApiUrl, async ({ request }) => {
-    if (request.headers.get('Content-Type') !== 'application/json') {
-      return validationError;
-    }
-    const body = await request.json();
-
-    if (typeof body != 'object') {
-      return HttpResponse.text('Not Found', { status: 404 });
-    }
-    if (!body || !(body['ids'] || Array.isArray(body))) {
-      return validationError;
-    }
-    return HttpResponse.json({ data: mockReceipts });
-  }),
-);
-
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
-
-afterAll(() => {
-  server.close();
+beforeEach(() => {
+  server = new MockExpoServer();
 });
 
 afterEach(() => {
-  server.resetHandlers();
+  server[Symbol.dispose]();
+});
+
+function client(options: Partial<ExpoClientOptions> = {}): Expo {
+  return new ExpoClient({ accessToken, ...options });
+}
+
+/** Returns what a promise rejects with, so that a test can check more than one property. */
+async function rejectionOf(promise: Promise<unknown>): Promise<any> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('Expected the promise to reject');
+}
+
+test('exports the client by name and as the default', () => {
+  expect(ExpoClient).toBe(Expo);
 });
 
 describe('sending push notification messages', () => {
-  test('resolves with the data from the server response', () =>
-    expect(client().sendPushNotificationsAsync([{ to: 'one' }])).resolves.toEqual(mockTickets));
-
-  test('compresses request bodies over 1 KiB', () => {
-    const messages = [{ to: 'a', body: new Array(1500).join('?') }];
-    const messageLength = JSON.stringify(messages).length;
-    expect(messageLength).toBeGreaterThan(1024);
-
-    return expect(client().sendPushNotificationsAsync(messages)).resolves.toEqual(mockTickets);
+  test('resolves with the data from the server response', async () => {
+    server.reply(200, { data: mockTickets });
+    expect(await client().sendPushNotificationsAsync([{ to: 'one' }])).toEqual(mockTickets);
   });
 
-  test(`throws an error when the number of tickets doesn't match the number of messages`, async () => {
-    server.use(http.post(sendApiUrl, () => HttpResponse.json({ data: Array(2) })));
+  test('sends the messages as JSON to the push service', async () => {
+    server.reply(200, { data: mockTickets });
+    const messages = [{ to: 'one', title: 'Xin chào 🚀', data: { nested: [1, null] } }];
+    await client().sendPushNotificationsAsync(messages);
 
-    await expect(client().sendPushNotificationsAsync([{ to: 'a' }])).rejects.toThrow(
-      `Expected Expo to respond with 1 ticket but got 2`,
+    const { method, url, headers, body } = server.lastRequest;
+    expect(method).toBe('POST');
+    expect(url).toBe(sendApiUrl);
+    expect(url).toBe('https://exp.host/--/api/v2/push/send');
+    expect(body).toEqual(messages);
+    expect(headers.get('Accept')).toBe('application/json');
+    expect(headers.get('Accept-Encoding')).toBe('gzip, deflate');
+    expect(headers.get('Content-Type')).toBe('application/json');
+    expect(headers.get('Authorization')).toBe(`Bearer ${accessToken}`);
+  });
+
+  test('sends the SDK version in the User-Agent header', async () => {
+    server.reply(200, { data: mockTickets });
+    await client().sendPushNotificationsAsync([{ to: 'one' }]);
+    expect(server.lastRequest.headers.get('User-Agent')).toBe(
+      `expo-server-sdk-node/${packageJson.version}`,
     );
+  });
+
+  test('sends no Authorization header without an access token', async () => {
+    server.reply(200, { data: mockTickets });
+    await new ExpoClient().sendPushNotificationsAsync([{ to: 'one' }]);
+    expect(server.lastRequest.headers.has('Authorization')).toBe(false);
+  });
+
+  test('throws an error if the bearer token is invalid', async () => {
+    const reply = { error: 'invalid_token', error_description: 'The bearer token is invalid' };
+    server.reply(401, reply);
+    const error = await rejectionOf(client().sendPushNotificationsAsync([{ to: 'one' }]));
+    expect(error.message).toContain('The bearer token is invalid');
+    expect(error.statusCode).toBe(401);
+    expect(error.errorData).toEqual(reply);
+  });
+
+  test('compresses request bodies over 1 KiB with zstd', async () => {
+    const messages = [{ to: 'a', body: '🚀 ' + '?'.repeat(1500) }];
+    server.reply(200, { data: mockTickets });
+    expect(await client().sendPushNotificationsAsync(messages)).toEqual(mockTickets);
+
+    const { headers, rawBody, body } = server.lastRequest;
+    expect(headers.get('Content-Encoding')).toBe('zstd');
+    expect(body).toEqual(messages);
+    expect(rawBody.length).toBeLessThan(JSON.stringify(messages).length);
+  });
+
+  test('does not compress request bodies at 1024 characters', async () => {
+    const baseLength = JSON.stringify([{ to: 'a', body: '' }]).length;
+    const messages = [{ to: 'a', body: '?'.repeat(1024 - baseLength) }];
+    expect(JSON.stringify(messages)).toHaveLength(1024);
+
+    server.reply(200, { data: mockTickets });
+    await client().sendPushNotificationsAsync(messages);
+    expect(server.lastRequest.headers.has('Content-Encoding')).toBe(false);
+    expect(server.lastRequest.rawBody.toString()).toBe(JSON.stringify(messages));
+  });
+
+  test('sends requests through the proxy when provided', async () => {
+    const proxied: { url: string; authorization: string | null }[] = [];
+    using proxy = Bun.serve({
+      port: 0,
+      fetch(request) {
+        proxied.push({
+          url: request.url,
+          authorization: request.headers.get('Proxy-Authorization'),
+        });
+        return Response.json({ data: mockTickets });
+      },
+    });
+
+    const viaUrl = client({ proxy: proxy.url.href });
+    expect(await viaUrl.sendPushNotificationsAsync([{ to: 'one' }])).toEqual(mockTickets);
+
+    const viaObject = client({
+      proxy: { url: proxy.url.href, headers: { 'Proxy-Authorization': 'Bearer secret' } },
+    });
+    await viaObject.getPushNotificationReceiptsAsync([]).catch(() => {});
+
+    expect(proxied).toEqual([
+      { url: expect.stringContaining('/--/api/v2/push/send'), authorization: null },
+      { url: expect.stringContaining('/push/getReceipts'), authorization: 'Bearer secret' },
+    ]);
+    // Nothing went to the push service directly
+    expect(server.requests).toBeEmpty();
+  });
+
+  test('leaves the proxy to the environment when none is provided', async () => {
+    server.reply(200, { data: mockTickets });
+    await client().sendPushNotificationsAsync([{ to: 'one' }]);
+    expect(server.lastFetchOptions).not.toHaveProperty('proxy');
+  });
+
+  test("throws an error when the number of tickets doesn't match the number of messages", async () => {
+    server.reply(200, { data: [{}, {}] });
+    const error = await rejectionOf(client().sendPushNotificationsAsync([{ to: 'a' }]));
+    expect(error.message).toBe('Expected Expo to respond with 1 ticket but got 2');
+    expect(error.data).toEqual([{}, {}]);
+
+    server.reply(200, { data: [{}, {}] });
     await expect(client().sendPushNotificationsAsync(Array(3).fill({ to: 'a' }))).rejects.toThrow(
-      `Expected Expo to respond with 3 tickets but got 2`,
+      'Expected Expo to respond with 3 tickets but got 2',
     );
   });
 
-  describe('200 response with well-formed API errors', () => {
-    const code = 'TEST_API_ERROR';
-    const message = 'This is a test error';
-    beforeEach(() => {
-      server.use(http.post(sendApiUrl, () => HttpResponse.json({ errors: [{ code, message }] })));
-    });
-    test('rejects with the error message', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toThrow(message));
-    test('rejects with the error code', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({ code }));
+  test('counts every recipient of a message', async () => {
+    const data = [{ status: 'ok' }, { status: 'ok' }, { status: 'ok' }];
+    server.reply(200, { data });
+    const messages = [{ to: ['a', 'b'] }, { to: 'c' }];
+    expect(await client().sendPushNotificationsAsync(messages)).toEqual(data as any);
   });
 
-  test('handles 200 HTTP responses with malformed JSON', async () => {
-    server.use(
-      http.post(sendApiUrl, () => HttpResponse.text('<!DOCTYPE html><body>Not JSON</body>')),
-    );
-
-    await expect(client().sendPushNotificationsAsync([])).rejects.toThrow(
-      `Expo responded with an error`,
-    );
-  });
-
-  describe('non-200 response with well-formed API errors', () => {
-    const code = 'TEST_API_ERROR';
-    const message = 'This is a test error';
-    beforeEach(() => {
-      server.use(
-        http.post(sendApiUrl, () =>
-          HttpResponse.json({ errors: [{ code, message }] }, { status: 400 }),
-        ),
+  test.each([{}, { data: null }, { data: { status: 'ok' } }])(
+    'throws an error when the response has no list of tickets: %j',
+    async (reply) => {
+      server.reply(200, reply);
+      const error = await rejectionOf(client().sendPushNotificationsAsync([{ to: 'a' }]));
+      expect(error.message).toBe(
+        'Expected Expo to respond with 1 ticket but received data of another type',
       );
+      expect(error.data).toEqual((reply as any).data);
+    },
+  );
+
+  test('rejects when the push service cannot be reached', async () => {
+    server[Symbol.dispose]();
+    using fetchSpy = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unable to connect'));
+    await expect(client().sendPushNotificationsAsync([{ to: 'a' }])).rejects.toThrow(
+      'Unable to connect',
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  describe.each([200, 400])('%d response with well-formed API errors', (status) => {
+    test('rejects with the error message, code and status code', async () => {
+      const code = 'TEST_API_ERROR';
+      const message = 'This is a test error';
+      server.reply(status, { errors: [{ code, message }] });
+      const error = await rejectionOf(client().sendPushNotificationsAsync([]));
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message, code, statusCode: status });
+      expect(error).not.toHaveProperty('details');
+      expect(error).not.toHaveProperty('serverStack');
+      expect(error).not.toHaveProperty('others');
     });
-    test('rejects with the error message', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toThrow(message));
-    test('rejects with the error code', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({ code }));
   });
 
-  test('handles non-200 HTTP responses with arbitrary JSON', () => {
-    server.use(
-      http.post(sendApiUrl, () => HttpResponse.json({ clowntown: true }, { status: 400 })),
-    );
-
-    return expect(client().sendPushNotificationsAsync([])).rejects.toThrow(
-      `Expo responded with an error`,
+  test('throws an error when a 200 response has an empty list of errors', async () => {
+    server.reply(200, { errors: [] });
+    await expect(client().sendPushNotificationsAsync([])).rejects.toThrow(
+      'Expected at least one error from Expo',
     );
   });
 
-  test('handles non-200 HTTP responses with arbitrary text', () => {
-    server.use(
-      http.post(sendApiUrl, () =>
-        HttpResponse.text('<!DOCTYPE html><body>Not JSON</body>', { status: 400 }),
-      ),
+  test.each([
+    [200, '<!DOCTYPE html><body>Not JSON</body>'],
+    [400, '<!DOCTYPE html><body>Not JSON</body>'],
+    [502, ''],
+  ])('handles %d HTTP responses that are not JSON: %j', async (statusCode, errorText) => {
+    server.reply(statusCode, errorText);
+    const error = await rejectionOf(client().sendPushNotificationsAsync([]));
+    expect(error.message).toBe(
+      `Expo responded with an error with status code ${statusCode}: ${errorText}`,
     );
-
-    return expect(client().sendPushNotificationsAsync([])).rejects.toThrow(
-      `Expo responded with an error`,
-    );
+    expect(error).toMatchObject({ statusCode, errorText });
   });
 
-  describe('well-formed API responses with multiple errors and extra details', () => {
+  test.each([{ clowntown: true }, { errors: [] }, { errors: 'oops' }, null])(
+    'handles non-200 HTTP responses with arbitrary JSON: %j',
+    async (reply) => {
+      server.reply(400, reply);
+      const error = await rejectionOf(client().sendPushNotificationsAsync([]));
+      expect(error.message).toStartWith('Expo responded with an error with status code 400');
+      expect(error.statusCode).toBe(400);
+      expect(error.errorData).toEqual(reply);
+    },
+  );
+
+  test('handles well-formed API responses with multiple errors and extra details', async () => {
     const errors = [
       {
         code: 'TEST_API_ERROR',
-        message: `This is a test error`,
+        message: 'This is a test error',
         details: { __debug: 'test debug information' },
         stack:
           'Error: This is a test error\n' +
           '    at SomeServerModule.method (SomeServerModule.js:131:20)',
       },
-      {
-        code: 'SYSTEM_ERROR',
-        message: `This is another error`,
-      },
+      { code: 'SYSTEM_ERROR', message: 'This is another error' },
     ];
-    beforeEach(() => {
-      server.use(http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 400 })));
+    server.reply(400, { errors });
+
+    const error = await rejectionOf(client().sendPushNotificationsAsync([]));
+    expect(error).toMatchObject({
+      message: errors[0]!.message,
+      code: errors[0]!.code,
+      details: errors[0]!.details,
+      serverStack: errors[0]!.stack,
+      statusCode: 400,
     });
-
-    test("throws the first error's message", () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toThrow(errors[0]?.message));
-
-    test('rejects with the code of the first error', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({
-        code: errors[0]?.code,
-      }));
-
-    test('rejects with the details of the first error', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({
-        details: errors[0]?.details,
-      }));
-
-    test('rejects with the stack of the the first error as "serverStack"', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({
-        serverStack: errors[0]?.stack,
-      }));
-
-    test('rejects with additional errors messages as "others"', () =>
-      expect(client().sendPushNotificationsAsync([])).rejects.toMatchObject({
-        others: [Error(errors[1]?.message)],
-      }));
+    expect(error.others).toHaveLength(1);
+    expect(error.others[0]).toBeInstanceOf(Error);
+    expect(error.others[0]).toMatchObject({
+      message: 'This is another error',
+      code: 'SYSTEM_ERROR',
+    });
   });
 
   describe('429 Too Many Requests', () => {
     const code = 'RATE_LIMIT_ERROR';
     const message = 'Rate limit exceeded';
     const errors = [{ code, message }];
-    const fastClient = client({ retryMinTimeout: 1 });
 
-    describe('when all retries fail', () => {
-      beforeEach(() => {
-        server.use(
-          http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 429 }), {
-            once: true,
-          }),
-        );
-        server.use(
-          http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 429 }), {
-            once: true,
-          }),
-        );
-        server.use(
-          http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 429 }), {
-            once: true,
-          }),
-        );
-      });
-
-      test('rejects with the error message', () =>
-        expect(fastClient.sendPushNotificationsAsync([])).rejects.toThrow(message));
-
-      test('rejects with the error code', () =>
-        expect(fastClient.sendPushNotificationsAsync([])).rejects.toMatchObject({ code }));
+    test('rejects with the API error when all retries fail', async () => {
+      server.reply(429, { errors }).reply(429, { errors }).reply(429, { errors });
+      const error = await rejectionOf(
+        client({ retryMinTimeout: 1 }).sendPushNotificationsAsync([]),
+      );
+      expect(error).toMatchObject({ message, code, statusCode: 429 });
+      expect(server.requests).toHaveLength(3);
     });
-    describe('when the second retry succeeds', () => {
-      const data = ['one', 'another'];
-      beforeEach(() => {
-        server.use(
-          http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 429 }), {
-            once: true,
-          }),
-        );
-        server.use(
-          http.post(sendApiUrl, () => HttpResponse.json({ errors }, { status: 429 }), {
-            once: true,
-          }),
-        );
-        server.use(http.post(sendApiUrl, () => HttpResponse.json({ data }), { once: true }));
-      });
-      test('resolves with the data response', () =>
-        expect(fastClient.sendPushNotificationsAsync([{ to: 'a' }, { to: 'b' }])).resolves.toEqual(
-          data,
-        ));
+
+    test('resolves with the data response when the second try succeeds', async () => {
+      const data = [{ status: 'ok' }, { status: 'ok' }] as ExpoPushTicket[];
+      server.reply(429, { errors }).reply(200, { data });
+      const messages = [{ to: 'a' }, { to: 'b' }];
+      expect(await client({ retryMinTimeout: 1 }).sendPushNotificationsAsync(messages)).toEqual(
+        data,
+      );
+      expect(server.requests.map(({ body }) => body)).toEqual([messages, messages]);
+    });
+
+    test('waits for retryMinTimeout, then twice as long', async () => {
+      server.reply(429, { errors }).reply(429, { errors }).reply(200, { data: [] });
+      const start = performance.now();
+      await client({ retryMinTimeout: 30 }).sendPushNotificationsAsync([]);
+      // Timers count in whole milliseconds
+      expect(performance.now() - start).toBeGreaterThanOrEqual(30 + 60 - 2);
+    });
+
+    test('does not retry other errors', async () => {
+      server.reply(500, { errors });
+      await rejectionOf(client({ retryMinTimeout: 1 }).sendPushNotificationsAsync([]));
+      expect(server.requests).toHaveLength(1);
+    });
+  });
+
+  describe('concurrent requests', () => {
+    async function send(options: Partial<ExpoClientOptions>, count: number): Promise<void> {
+      const expo = client(options);
+      for (let i = 0; i < count; i++) {
+        server.reply(200, { data: mockTickets }, { delay: 20 });
+      }
+      await Promise.all(
+        Array.from({ length: count }, () => expo.sendPushNotificationsAsync([{ to: 'a' }])),
+      );
+      expect(server.requests).toHaveLength(count);
+    }
+
+    test('are limited to 6 by default', async () => {
+      await send({}, 10);
+      expect(server.maxConcurrentRequests).toBe(6);
+    });
+
+    test('are limited to maxConcurrentRequests', async () => {
+      await send({ maxConcurrentRequests: 2 }, 5);
+      expect(server.maxConcurrentRequests).toBe(2);
+    });
+
+    test('free their place when they fail', async () => {
+      const expo = client({ maxConcurrentRequests: 1 });
+      server.reply(500, 'oops').reply(200, { data: mockTickets });
+      const results = await Promise.allSettled([
+        expo.sendPushNotificationsAsync([{ to: 'a' }]),
+        expo.sendPushNotificationsAsync([{ to: 'b' }]),
+      ]);
+      expect(results.map(({ status }) => status)).toEqual(['rejected', 'fulfilled']);
     });
   });
 });
 
 describe('retrieving push notification receipts', () => {
-  test('resolves with the data response from the Expo API server', () => {
-    return expect(client().getPushNotificationReceiptsAsync([])).resolves.toEqual(mockReceipts);
+  test('resolves with the data response from the Expo API server', async () => {
+    const ids = Object.keys(mockReceipts);
+    server.reply(200, { data: mockReceipts });
+    expect(await client().getPushNotificationReceiptsAsync(ids)).toEqual(mockReceipts as any);
+    expect(server.lastRequest.url).toBe(getReceiptsApiUrl);
+    expect(server.lastRequest.url).toBe('https://exp.host/--/api/v2/push/getReceipts');
+    expect(server.lastRequest.body).toEqual({ ids });
   });
 
-  describe('if the response is not a map', () => {
-    const data = [{ status: 'ok' }];
-    beforeEach(() => {
-      server.use(http.post(getReceiptsApiUrl, () => HttpResponse.json({ data })));
-    });
-    test('throws an error', () =>
-      expect(client().getPushNotificationReceiptsAsync([])).rejects.toThrow(
-        `Expected Expo to respond with a map`,
-      ));
-    test('rejects with the response', () =>
-      expect(client().getPushNotificationReceiptsAsync([])).rejects.toMatchObject({ data }));
+  test('compresses receipt request bodies over 1 KiB with zstd', async () => {
+    const ids = Array.from({ length: 40 }, () => crypto.randomUUID());
+    server.reply(200, { data: mockReceipts });
+    expect(await client().getPushNotificationReceiptsAsync(ids)).toEqual(mockReceipts as any);
+    expect(server.lastRequest.headers.get('Content-Encoding')).toBe('zstd');
+    expect(server.lastRequest.body).toEqual({ ids });
   });
+
+  test.each([{ data: [{ status: 'ok' }] }, { data: null }, { data: 'receipts' }, {}, null])(
+    'throws an error if the response is not a map: %j',
+    async (reply) => {
+      server.reply(200, reply);
+      const error = await rejectionOf(client().getPushNotificationReceiptsAsync([]));
+      expect(error.message).toContain('Expected Expo to respond with a map');
+      expect(error.data).toEqual((reply as any)?.data);
+    },
+  );
 });
 
 describe('chunking push notification messages', () => {
   test('defines the push notification chunk size', () => {
-    expect(ExpoClient.pushNotificationChunkSizeLimit).toBeDefined();
+    expect(ExpoClient.pushNotificationChunkSizeLimit).toBe(100);
   });
 
   test('chunks lists of push notification messages', () => {
-    const messages = new Array(999).fill({ to: '?' });
+    const messages = Array.from({ length: 999 }, (_, i) => ({ to: `${i}` }));
     const chunks = client().chunkPushNotifications(messages);
-    let totalMessageCount = 0;
-    for (const chunk of chunks) {
-      totalMessageCount += chunk.length;
-    }
-    expect(totalMessageCount).toBe(messages.length);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([...Array(9).fill(100), 99]);
+    expect(chunks.flat()).toEqual(messages);
   });
 
   test('can chunk small lists of push notification messages', () => {
-    const messages = new Array(10).fill({ to: '?' });
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0]).toHaveLength(10);
+    const messages = Array(10).fill({ to: '?' });
+    expect(client().chunkPushNotifications(messages)).toEqual([messages]);
   });
 
   test('chunks single push notification message with lists of recipients', () => {
-    const messagesLength = 999;
-
-    const messages = [{ to: new Array(messagesLength).fill('?') }];
-    const chunks = client().chunkPushNotifications(messages);
-    for (const chunk of chunks) {
-      // Each chunk should only contain a single message with 100 recipients
-      expect(chunk).toHaveLength(1);
-    }
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(messagesLength);
+    const to = Array.from({ length: 999 }, (_, i) => `${i}`);
+    const chunks = client().chunkPushNotifications([{ to, title: 'Hello' }]);
+    // Each chunk should only contain a single message, with everything but the recipients kept
+    expect(chunks).toHaveLength(10);
+    expect(chunks.every(([message, ...others]) => message && !others.length)).toBe(true);
+    expect(chunks.flat().every(({ title }) => title === 'Hello')).toBe(true);
+    expect(chunks.flat().flatMap((message) => message.to)).toEqual(to);
+    expect(countAndValidateMessages(chunks)).toBe(999);
   });
 
   test('can chunk single push notification message with small lists of recipients', () => {
-    const messagesLength = 10;
-
-    const messages = [{ to: new Array(messagesLength).fill('?') }];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0]).toHaveLength(1);
-    assert.ok(chunks[0]);
-    expect(chunks[0][0]?.to).toHaveLength(messagesLength);
+    const messages = [{ to: Array(10).fill('?') }];
+    expect(client().chunkPushNotifications(messages)).toEqual([messages]);
   });
 
   test('chunks push notification messages mixed with lists of recipients and single recipient', () => {
-    const messages = [
-      { to: new Array(888).fill('?') },
-      ...new Array(999).fill({
-        to: '?',
-      }),
-      { to: new Array(90).fill('?') },
-      ...new Array(10).fill({ to: '?' }),
-    ];
-    const chunks = client().chunkPushNotifications(messages);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(888 + 999 + 90 + 10);
-  });
-});
-
-describe('chunking a single push notification message with multiple recipients', () => {
-  test('one message with 100 recipients', () => {
-    const messages = [{ to: new Array(100).fill('?') }];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0]).toHaveLength(1);
-    assert.ok(chunks[0]);
-    expect(chunks[0][0]?.to).toHaveLength(100);
+    const chunks = client().chunkPushNotifications([
+      { to: Array(888).fill('?') },
+      ...Array(999).fill({ to: '?' }),
+      { to: Array(90).fill('?') },
+      ...Array(10).fill({ to: '?' }),
+    ]);
+    expect(countAndValidateMessages(chunks)).toBe(888 + 999 + 90 + 10);
   });
 
-  test('one message with 101 recipients', () => {
-    const messages = [{ to: new Array(101).fill('?') }];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0]).toHaveLength(1);
-    expect(chunks[1]).toHaveLength(1);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(101);
-  });
-
-  test('one message with 99 recipients and two additional messages', () => {
-    const messages = [{ to: new Array(99).fill('?') }, ...new Array(2).fill({ to: '?' })];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0]).toHaveLength(2);
-    expect(chunks[1]).toHaveLength(1);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(99 + 2);
-  });
-
-  test('one message with 100 recipients and two additional messages', () => {
-    const messages = [{ to: new Array(100).fill('?') }, ...new Array(2).fill({ to: '?' })];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0]).toHaveLength(1);
-    expect(chunks[1]).toHaveLength(2);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(100 + 2);
-  });
-
-  test('99 messages and one additional message with with two recipients', () => {
-    const messages = [...new Array(99).fill({ to: '?' }), { to: new Array(2).fill('?') }];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0]).toHaveLength(100);
-    expect(chunks[1]).toHaveLength(1);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(99 + 2);
-  });
-
-  test('no message', () => {
-    expect(client().chunkPushNotifications([])).toHaveLength(0);
-  });
-
-  test('one message with no recipient', () => {
-    expect(client().chunkPushNotifications([{ to: [] }])).toHaveLength(0);
-  });
-
-  test('two messages and one additional message with no recipient', () => {
-    const messages = [...new Array(2).fill({ to: '?' }), { to: [] }];
-    const chunks = client().chunkPushNotifications(messages);
-    expect(chunks).toHaveLength(1);
-    // The message with no recipient should be removed.
-    expect(chunks[0]).toHaveLength(2);
-    const totalMessageCount = countAndValidateMessages(chunks);
-    expect(totalMessageCount).toBe(2);
-  });
+  // Each case lists the number of recipients per message. 1 stands for a single, unlisted recipient.
+  test.each([
+    { name: 'one message with 100 recipients', messages: [100], chunks: [[100]] },
+    { name: 'one message with 101 recipients', messages: [101], chunks: [[100], [1]] },
+    {
+      name: 'one message with 99 recipients and two additional messages',
+      messages: [99, 1, 1],
+      chunks: [[99, 1], [1]],
+    },
+    {
+      name: 'one message with 100 recipients and two additional messages',
+      messages: [100, 1, 1],
+      chunks: [[100], [1, 1]],
+    },
+    {
+      name: '99 messages and one additional message with two recipients',
+      messages: [...Array(99).fill(1), 2],
+      chunks: [Array(100).fill(1), [1]],
+    },
+    { name: 'no message', messages: [], chunks: [] },
+    { name: 'one message with no recipient', messages: [0], chunks: [] },
+    {
+      name: 'two messages and one additional message with no recipient',
+      messages: [1, 1, 0],
+      chunks: [[1, 1]],
+    },
+  ] as { name: string; messages: number[]; chunks: number[][] }[])(
+    '$name',
+    ({ messages, chunks }) => {
+      const result = client().chunkPushNotifications(
+        messages.map((count) => ({ to: count === 1 ? '?' : Array(count).fill('?') })),
+      );
+      expect<number[][]>(
+        result.map((chunk) => chunk.map((m) => ExpoClient._getActualMessageCount([m]))),
+      ).toEqual(chunks);
+    },
+  );
 });
 
 describe('chunking push notification receipt IDs', () => {
   test('defines the push notification receipt ID chunk size', () => {
-    expect(ExpoClient.pushNotificationReceiptChunkSizeLimit).toBeDefined();
+    expect(ExpoClient.pushNotificationReceiptChunkSizeLimit).toBe(300);
   });
 
   test('chunks lists of push notification receipt IDs', () => {
-    const client = new ExpoClient();
-    const receiptIds = new Array(2999).fill('F5741A13-BCDA-434B-A316-5DC0E6FFA94F');
-    const chunks = client.chunkPushNotificationReceiptIds(receiptIds);
-    let totalReceiptIdCount = 0;
-    for (const chunk of chunks) {
-      totalReceiptIdCount += chunk.length;
-    }
-    expect(totalReceiptIdCount).toBe(receiptIds.length);
+    const receiptIds = Array.from({ length: 2999 }, (_, i) => `${i}`);
+    const chunks = client().chunkPushNotificationReceiptIds(receiptIds);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([...Array(9).fill(300), 299]);
+    expect(chunks.flat()).toEqual(receiptIds);
+  });
+
+  test('makes no empty chunks', () => {
+    expect(client().chunkPushNotificationReceiptIds([])).toEqual([]);
+    expect(client().chunkPushNotificationReceiptIds(Array(300).fill('?'))).toHaveLength(1);
   });
 });
 
 describe('.isExpoPushToken', () => {
-  test('returns true for ExpoPushToken[.*]', () => {
-    expect(ExpoClient.isExpoPushToken('ExpoPushToken[xxxxxxxxxxxxxxxxxxxxxx]')).toBe(true);
+  test.each([
+    'ExpoPushToken[xxxxxxxxxxxxxxxxxxxxxx]',
+    'ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]',
+    'F5741A13-BCDA-434B-A316-5DC0E6FFA94F',
+  ])('returns true for %s', (token) => {
+    expect(ExpoClient.isExpoPushToken(token)).toBe(true);
   });
-  test('returns true for ExponentPushToken[.*]', () => {
-    expect(ExpoClient.isExpoPushToken('ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]')).toBe(true);
-  });
-  test('returns true for UUIDs', () => {
-    expect(ExpoClient.isExpoPushToken('F5741A13-BCDA-434B-A316-5DC0E6FFA94F')).toBe(true);
-  });
-  test('returns false for FCM tokens', () => {
-    expect(
-      ExpoClient.isExpoPushToken(
-        'dOKpuo4qbsM:APA91bHkSmF84ROx7Y-2eMGxc0lmpQeN33ZwDMG763dkjd8yjKK-rhPtiR1OoIWNG5ZshlL8oyxsTnQ5XtahyBNS9mJAvfeE6aHzv_mOF_Ve4vL2po4clMIYYV2-Iea_sZVJF7xFLXih4Y0y88JNYULxFfz-XXXXX',
-      ),
-    ).toBe(false);
-  });
-  test('returns false for APNS tokens', () => {
-    expect(
-      ExpoClient.isExpoPushToken(
-        '5fa729c6e535eb568g18fdabd35785fc60f41c161d9d7cf4b0bbb0d92437fda0',
-      ),
-    ).toBe(false);
+
+  test.each([
+    [
+      'FCM tokens',
+      'dOKpuo4qbsM:APA91bHkSmF84ROx7Y-2eMGxc0lmpQeN33ZwDMG763dkjd8yjKK-rhPtiR1OoIWNG5ZshlL8oyxsTnQ5XtahyBNS9mJAvfeE6aHzv_mOF_Ve4vL2po4clMIYYV2-Iea_sZVJF7xFLXih4Y0y88JNYULxFfz-XXXXX',
+    ],
+    ['APNS tokens', '5fa729c6e535eb568g18fdabd35785fc60f41c161d9d7cf4b0bbb0d92437fda0'],
+    ['unclosed tokens', 'ExpoPushToken[xxxxxxxxxxxxxxxxxxxxxx'],
+    ['empty strings', ''],
+    ['undefined', undefined],
+    ['numbers', 42],
+  ])('returns false for %s', (_name, token) => {
+    expect(ExpoClient.isExpoPushToken(token)).toBe(false);
   });
 });
 
 function countAndValidateMessages(chunks: ExpoPushMessage[][]): number {
-  let totalMessageCount = 0;
-  for (const chunk of chunks) {
-    const chunkMessagesCount = ExpoClient._getActualMessageCount(chunk);
-    expect(chunkMessagesCount).toBeLessThanOrEqual(ExpoClient.pushNotificationChunkSizeLimit);
-    totalMessageCount += chunkMessagesCount;
-  }
-  return totalMessageCount;
-}
-
-function client(options: object = {}) {
-  return new ExpoClient({ accessToken, ...options });
+  const counts = chunks.map((chunk) => ExpoClient._getActualMessageCount(chunk));
+  expect(Math.max(...counts)).toBeLessThanOrEqual(ExpoClient.pushNotificationChunkSizeLimit);
+  return counts.reduce((total, count) => total + count, 0);
 }
