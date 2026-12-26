@@ -5,42 +5,34 @@ on:
   push:
     branches:
       - main
-env:
-  # renovate datasource=github-releases depName=jdx/mise
-  MISE_VERSION: 'v2025.11.7'
 
-# `id-token` for publishing: https://docs.npmjs.com/trusted-publishers#github-actions-configuration
-# the rest for release-please: https://github.com/googleapis/release-please-action#basic-configuration
+# https://github.com/googleapis/release-please-action#basic-configuration
 permissions:
-  id-token: write # Required for kOIDC
   contents: write # Required by release-please to create a release
   pull-requests: write # Required by release-please to open a release PR
   issues: write # Required by release-please to comment on release-related issues
 
 jobs:
   release-please:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: googleapis/release-please-action@16a9c90856f42705d54a6fda1823352bdc62cf38 # v4.4.0
         id: release
         with:
           release-type: node
-      # The logic below handles the npm publication:
+      # The steps below publish to npm, and only run when a new release is created
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        # these if statements ensure that a publication only occurs when
-        # a new release is created:
         if: ${{ steps.release.outputs.release_created }}
-      - uses: jdx/mise-action@v3.5.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          version: ${{ env.MISE_VERSION }}
+          bun-version: 1.5.0
         if: ${{ steps.release.outputs.release_created }}
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6
-        with:
-          cache: yarn
-          registry-url: 'https://registry.npmjs.org'
+      - run: bun install --frozen-lockfile
         if: ${{ steps.release.outputs.release_created }}
-      - run: yarn --immutable
+      - run: bun run test
         if: ${{ steps.release.outputs.release_created }}
-      - run: |
-          yarn npm publish --provenance
+      # bun publish supports neither trusted publishing nor provenance yet, so it needs a token
+      - run: bun publish --access public
+        env:
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
         if: ${{ steps.release.outputs.release_created }}
