@@ -32,7 +32,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "bun": ">=1.2.14"
+    "bun": ">=1.3.4"
   },
   "scripts": {
     "build": "rm -rf build && bun build src/ExpoClient.ts --target bun --outdir build --dts",

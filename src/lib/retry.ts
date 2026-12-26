@@ -103,7 +103,13 @@ export function wrap(
     ? [undefined, optionsOrMethods]
     : [optionsOrMethods, methodNames];
 
-  for (const name of names ?? Object.keys(target)) {
+  // Object.keys would leave out inherited methods
+  const allNames: string[] = [];
+  for (const name in target) {
+    allNames.push(name);
+  }
+
+  for (const name of names ?? allNames) {
     const original = target[name];
     if (typeof original !== 'function') {
       continue;

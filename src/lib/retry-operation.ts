@@ -24,7 +24,7 @@ type AttemptFunction = (attempt: number) => unknown;
 export type OperationTimeout = {
   /** Milliseconds after which `cb` is called if the attempt is still running. */
   timeout?: number;
-  cb?: (attempt?: number) => void;
+  cb?: (this: RetryOperation, attempt?: number) => void;
 };
 
 export class RetryOperation {
@@ -46,7 +46,7 @@ export class RetryOperation {
     this.timeouts = [...timeouts];
     this.options = typeof options === 'boolean' ? { forever: options } : options;
     if (this.options.forever) {
-      this.repeatedTimeout = timeouts.at(-1);
+      this.repeatedTimeout = timeouts.at(-1) ?? 0;
     }
   }
 
@@ -154,9 +154,9 @@ export class RetryOperation {
     }
     this.operationTimer = setTimeout(() => {
       if (attempt === undefined) {
-        cb();
+        cb.call(this);
       } else {
-        cb(attempt);
+        cb.call(this, attempt);
       }
     }, timeout);
     if (unref) {

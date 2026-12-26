@@ -14,7 +14,7 @@ Notable changes:
 
 ## Usage
 
-Requires Bun 1.2.14 or later.
+Requires Bun 1.3.4 or later.
 
 ```bash
 bun add expo-server-sdk-bun

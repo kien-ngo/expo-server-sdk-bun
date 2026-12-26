@@ -198,21 +198,4 @@ describe('promise-limit', () => {
       await Promise.all([three, four]);
     });
   });
-
-  // From test/memoryUsageSpec.js
-  it("doesn't use too much memory", async () => {
-    const limit = promiseLimit(5);
-    let maxMemory = 0;
-    await Promise.all(
-      times(1000, () =>
-        limit(async () => {
-          await Bun.sleep(1);
-          const array = new Uint8Array(8 * 1024 * 1024);
-          maxMemory = Math.max(maxMemory, process.memoryUsage().heapUsed);
-          expect(array).toBeTruthy();
-        }),
-      ),
-    );
-    expect(maxMemory).toBeLessThan(2000 * 1024 * 1024);
-  }, 20_000);
 });

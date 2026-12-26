@@ -176,11 +176,15 @@ describe('sending push notification messages', () => {
 
   test('rejects when the push service cannot be reached', async () => {
     server[Symbol.dispose]();
-    using fetchSpy = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unable to connect'));
-    await expect(client().sendPushNotificationsAsync([{ to: 'a' }])).rejects.toThrow(
-      'Unable to connect',
-    );
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const fetchSpy = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unable to connect'));
+    try {
+      await expect(client().sendPushNotificationsAsync([{ to: 'a' }])).rejects.toThrow(
+        'Unable to connect',
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   describe.each([200, 400])('%d response with well-formed API errors', (status) => {

@@ -142,6 +142,10 @@ describe('retrying forever', () => {
     expectDelays(operation({ retries: Infinity, minTimeout: 5, maxTimeout: 5 }), [5, 5, 5, 5]);
   });
 
+  test('retries at once when there are no timeouts', () => {
+    expectDelays(new RetryOperation([], { forever: true }), [0, 0, 0, 0]);
+  });
+
   test('uses the first timeout, until it is stopped', async () => {
     const op = operation({ retries: 0, minTimeout: 1, maxTimeout: 1, forever: true });
     const attempts = await new Promise<number>((resolve) => {
@@ -199,12 +203,14 @@ describe('operation timeout', () => {
         });
         const attempts: number[] = [];
         const timeoutArguments: unknown[][] = [];
+        const timeoutReceivers: unknown[] = [];
         const retryResults: boolean[] = [];
 
         op.attempt((attempt) => attempts.push(attempt), {
           timeout: 10,
-          cb: (...args) => {
+          cb(...args) {
             timeoutArguments.push(args);
+            timeoutReceivers.push(this);
             retryResults.push(op.retry(new Error('timeout')));
           },
         });
@@ -219,6 +225,7 @@ describe('operation timeout', () => {
 
         expect(attempts).toEqual([1, 2]);
         expect(timeoutArguments).toEqual(consistent ? [[1], [2]] : [[], [2]]);
+        expect(timeoutReceivers).toEqual([op, op]);
         expect(retryResults).toEqual([true, false]);
         expect(timers.map((timer) => timer.unref.mock.calls.length)).toEqual(
           unref ? [consistent ? 1 : 0, 1, 1] : [0, 0, 0],
@@ -345,6 +352,12 @@ describe('wrap', () => {
     wrap(lib);
     expect(wrappedNames(lib)).toEqual(['fn1', 'fn2', 'fn3']);
     expect(lib['notAFunction']).toBe(1);
+  });
+
+  test('wraps inherited methods', () => {
+    const lib: Record<string, any> = Object.create(getLib());
+    wrap(lib);
+    expect(Object.keys(lib)).toEqual(['fn1', 'fn2', 'fn3']);
   });
 
   test('wraps all methods with options', () => {
