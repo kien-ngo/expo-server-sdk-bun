@@ -25,4 +25,7 @@ jobs:
         with:
           bun-version: 1.3.4 # The minimum in package.json
       # Bun 1.3 cannot read the lockfile of Bun 1.5, and the tests need no packages
-      - run: bun test
+      # It also counts function coverage differently, so only the other job checks coverage
+      - run: |
+          printf '[test]\ncoverage = false\n' > "$RUNNER_TEMP/bunfig.toml"
+          bun --config="$RUNNER_TEMP/bunfig.toml" test
